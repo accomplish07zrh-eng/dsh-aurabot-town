@@ -144,6 +144,7 @@ export class Town {
     const res = await this.#get('/v1/agent/status')
     if (!res?.ok || res.actorId == null) protocolError()
     const { actorId, actorName, roomId, seatKind, paused } = res
+    this.verify?.(String(actorId), res.serverId == null ? undefined : String(res.serverId))
     this.actor = { actorId, actorName, roomId, seatKind, paused }
     return this.actor
   }
@@ -169,7 +170,7 @@ export class Town {
       const hello = await this.#rpc('initialize', {
         protocolVersion: '2025-06-18',
         capabilities: {},
-        clientInfo: { name: 'aurabot-town-fish', version: '1.0.0' },
+        clientInfo: { name: 'aurabot-town-fish', version: '1.1.0' },
       })
       if (!hello.capabilities?.tools) protocolError()
       this.#initialized = true

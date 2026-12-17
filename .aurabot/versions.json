@@ -1,10 +1,10 @@
 {
   "@aurabot-plugin/town-fish": {
-    "version": "1.0.0",
+    "version": "1.1.0",
     "artifact": {
-      "url": "https://github.com/aureth-labs/dsh-aurabot-town/releases/download/aurabot-plugin-town-fish-v1.0.0/aurabot-plugin-town-fish-v1.0.0.zip",
-      "sha256": "9b9c3ddddebf5b786c360dbc8020b63a98f12492608bb2258649d948045ab538",
-      "size": 12835
+      "url": "https://github.com/aureth-labs/dsh-aurabot-town/releases/download/aurabot-plugin-town-fish-v1.1.0/aurabot-plugin-town-fish-v1.1.0.zip",
+      "sha256": "c37437f56bdf95c6c3b279bcc2b567afbd35fed1b0de71a9dd4be5177d61aaf7",
+      "size": 16637
     }
   }
 }

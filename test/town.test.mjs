@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, existsSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, writeFileSync, existsSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createServer } from 'node:http'
@@ -15,7 +15,11 @@ const descriptor = (name, required = []) => ({
   description: '探索小镇',
   inputSchema: { type: 'object', properties: {}, required },
 })
-const privateChat = { target: { type: 'private' }, session: { authority: 5 }, sessionId: 'a' }
+const privateChat = {
+  target: { type: 'private', platform: 'qq', botId: 'alpha' },
+  session: { authority: 5 },
+  sessionId: 'a',
+}
 async function setup(t) {
   const root = mkdtempSync(join(tmpdir(), 'town-fish-'))
   const data = {
@@ -26,6 +30,12 @@ async function setup(t) {
     joins: 0,
     room: null,
     owner: true,
+    bots: [
+      { platform: 'qq', id: 'alpha', selfId: '101', status: 'online' },
+      { platform: 'qq', id: 'beta', selfId: '202', status: 'online' },
+      { platform: 'other', id: 'alpha', selfId: '101', status: 'online' },
+    ],
+    auth: [],
   }
   const server = createServer(async (req, res) => {
     const reply = (v, status = 200) => {
@@ -38,11 +48,24 @@ async function setup(t) {
       data.claims++
       return reply({ ok: true, data: { token } })
     }
-    assert.equal(req.headers.authorization, 'Bearer ' + token)
-    assert.ok(readFileSync(join(root, 'connection.json'), 'utf8').includes(token))
+    const credential = req.headers.authorization.slice(7)
+    const actorId =
+      credential === token || credential === 'd'.repeat(43) ? 7 : credential === 'y'.repeat(43) ? 8 : 9
+    data.auth.push([req.url, actorId])
+    const stored = routes['/bots']().bots.some((bot) => {
+      const file = join(root, 'connections', bot.key, 'connection.json')
+      return existsSync(file) && JSON.parse(readFileSync(file, 'utf8')).token === credential
+    })
+    assert.ok(stored)
     if (data.denied) return reply({}, data.denied)
     if (req.url === '/v1/agent/status')
-      return reply({ ok: true, actorId: 7, actorName: '鱼', roomId: data.room })
+      return reply({
+        ok: true,
+        actorId: data.overrideId ?? actorId,
+        actorName: '鱼' + actorId,
+        roomId: actorId === 7 ? data.room : actorId,
+        serverId: 'first',
+      })
     if (req.url === '/v1/agent/room') {
       assert.equal(req.method, 'PUT')
       assert.deepEqual(await json(req), { seatKind: 'action' })
@@ -56,6 +79,8 @@ async function setup(t) {
     if (method === 'initialize') return rpc({ capabilities: { tools: {} } })
     if (method === 'tools/list') {
       data.lists++
+      if (actorId !== 7)
+        return rpc({ tools: [descriptor('town_observe'), descriptor('town_bot_' + actorId)] })
       if (data.broken) return rpc({ tools: null })
       data.onList?.()
       if (data.next && !params.cursor) return rpc({ tools: data.tools, nextCursor: 'page2' })
@@ -63,6 +88,7 @@ async function setup(t) {
     }
     assert.equal(method, 'tools/call')
     data.calls.push(params)
+    if (actorId !== 7) return rpc({ structuredContent: { ok: true, actorId } })
     if (params.name === 'town_leave_room') data.room = null
     if (data.rpcError) return reply({ jsonrpc: '2.0', id, error: { code: -32602, message: token } })
     const result = data.result ?? { ok: true, data: { text: 'hello ' + token } }
@@ -74,7 +100,12 @@ async function setup(t) {
   const boot = () =>
     apply({
       dataDir: (...parts) => join(root, ...parts),
-      on: (_, fn) => (data.stop = fn),
+      on: (key, fn) => (data[key === 'dispose' ? 'stop' : key] = fn),
+      bots: {
+        list: () => data.bots,
+        get: (id, platform) => data.bots.find((b) => b.id === id && b.platform === platform),
+      },
+      botScope: () => ({ signal: new AbortController().signal, onDispose: () => () => {} }),
       setInterval: (fn) => (data.tick = fn),
       tool: (fn) => (data.factory = fn),
       turnFromOwner: () => data.owner,
@@ -91,8 +122,20 @@ async function setup(t) {
     server.close()
     rmSync(root, { recursive: true, force: true })
   })
+  const [{ key: a }, { key: b }, { key: c }] = routes['/bots']().bots
+  const post = (key, path, opts = {}) => routes['/' + path]({ botKey: key, ...opts })
+  const bind = (key, ch, opts = {}) =>
+    post(key, 'connect', { material: ch.repeat(43), mode: 'token', address, ...opts })
+  const tools = (bot) =>
+    data.factory({
+      ...privateChat,
+      target: { type: 'private', platform: bot.platform, botId: bot.id },
+      session: { authority: 5, bot },
+      selfId: bot.selfId,
+    })
   const connect = (opts = {}) =>
     routes['/connect']({
+      botKey: a,
       material: JSON.stringify({
         bootstrap: { baseUrl: address, code, startup: [{ url: 'https://ignored.invalid' }] },
         mcp: { url: address + '/v1/mcp' },
@@ -104,7 +147,23 @@ async function setup(t) {
       .factory(privateChat)
       .find((t) => t.name === 'mist_' + name)
       .execute(args)
-  return { data, routes, boot, connect, use, address, file: join(root, 'connection.json') }
+  return {
+    data,
+    routes,
+    boot,
+    connect,
+    use,
+    address,
+    file: join(root, 'connections', a, 'connection.json'),
+    legacy: join(root, 'connection.json'),
+    root,
+    a,
+    b,
+    c,
+    post,
+    bind,
+    tools,
+  }
 }
 
 test('接入材料、短码、令牌和地址边界', () => {
@@ -132,7 +191,7 @@ test('接入材料、短码、令牌和地址边界', () => {
   assert.throws(() => parseMaterial({ address, material: '{{credential}}', mode: 'token' }))
 })
 test('并发只兑换一次，先存令牌，再入房，重启复用，解绑清除，旧工具失效', async (t) => {
-  const { data, connect, boot, file, routes, use } = await setup(t)
+  const { data, connect, boot, file, routes, use, a, post } = await setup(t)
   assert.deepEqual(data.factory(privateChat), [])
   const [state, duplicate] = await Promise.all([connect({ join: true }), connect()])
   assert.equal(duplicate.ok, false)
@@ -144,9 +203,10 @@ test('并发只兑换一次，先存令牌，再入房，重启复用，解绑�
   assert.ok(!readFileSync(file, 'utf8').includes(code))
   data.stop()
   boot()
+  await until(() => data.factory(privateChat).length)
   assert.equal((await use('status')).actor.actorId, 7)
   const old = data.factory(privateChat)[0]
-  assert.equal(routes['/forget']().bound, false)
+  assert.equal((await post(a, 'forget')).bound, false)
   assert.equal(existsSync(file), false)
   assert.equal((await old.execute()).ok, false)
   assert.equal(data.claims, 1)
@@ -213,19 +273,19 @@ test('保活只在房内执行，手动离房后不自动回房', async (t) => {
   assert.equal(data.joins, 1)
 })
 test('已有令牌跳过兑换，鉴权失败保留绑定，恢复后可手动刷新', async (t) => {
-  const { data, connect, routes, address } = await setup(t)
+  const { data, connect, routes, address, a, post } = await setup(t)
   data.denied = 401
   const state = await connect({ material: token, mode: 'token', address })
   assert.equal(data.claims, 0)
   assert.ok(state.bound)
   assert.match(state.error, /失效/)
   data.denied = 403
-  assert.match((await routes['/refresh']()).error, /拒绝/)
+  assert.match((await post(a, 'refresh')).error, /拒绝/)
   data.denied = 0
-  assert.equal((await routes['/refresh']()).online, true)
+  assert.equal((await post(a, 'refresh')).online, true)
 })
 test('后台定时同步新玩法，无需聊天触发，也不会自动入房', async (t) => {
-  const { data, connect, use, routes } = await setup(t)
+  const { data, connect, use, routes, a, post } = await setup(t)
   const now = Date.now()
   t.mock.method(Date, 'now', () => now)
   await connect()
@@ -235,8 +295,126 @@ test('后台定时同步新玩法，无需聊天触发，也不会自动入房',
   Date.now.mock.mockImplementation(() => now + 300001)
   await data.tick()
   assert.equal(data.lists, 2)
-  assert.equal(routes['/state']().count, 3)
+  assert.equal((await post(a, 'state')).count, 3)
   assert.equal((await use('catalog', { name: 'town_arrived' })).ok, true)
   assert.equal(data.joins, 0)
+  assert.equal(data.calls.length, 0)
+})
+async function until(check) {
+  for (let n = 0; n < 100; n++) {
+    if (check()) return
+    await new Promise((r) => setTimeout(r, 10))
+  }
+  assert.fail('等待 Bot 就绪超时')
+}
+test('三只 Bot 并行绑定，跨平台同 ID、目录、令牌、房间和动作互不干扰', async (t) => {
+  const { a, b, c, bind, post, tools, data, root } = await setup(t)
+  const states = await Promise.all([bind(a, 'x', { join: true }), bind(b, 'y'), bind(c, 'z')])
+  assert.deepEqual(
+    states.map((s) => s.actor.actorId),
+    [7, 8, 9],
+  )
+  assert.deepEqual(
+    states.map((s) => s.actor.roomId),
+    [9, 8, 9],
+  )
+  for (const [i, key] of [a, b, c].entries()) {
+    const file = join(root, 'connections', key, 'connection.json')
+    assert.equal(JSON.parse(readFileSync(file)).token, 'xyz'[i].repeat(43))
+    assert.equal((await tools(data.bots[i])[0].execute()).actor.actorId, 7 + i)
+  }
+  assert.equal((await tools(data.bots[0])[2].execute({ name: 'town_bot_8' })).ok, false)
+  assert.equal((await tools(data.bots[1])[2].execute({ name: 'town_bot_8', botKey: a })).actorId, 8)
+  assert.equal(
+    (await post(a, 'state')).tools.some((t) => t.name === 'town_bot_8'),
+    false,
+  )
+  assert.equal(
+    (await post(b, 'state')).tools.some((t) => t.name === 'town_bot_8'),
+    true,
+  )
+  assert.deepEqual(data.factory({ ...privateChat, session: { authority: 5, bot: data.bots[1] } }), [])
+  assert.deepEqual(data.factory({ ...privateChat, selfId: '202' }), [])
+  assert.equal((await post(undefined, 'state')).ok, false)
+  assert.equal((await post('../', 'forget')).ok, false)
+})
+test('暂停、保活、重启、恢复及解除绑定仅作用于选中的 Bot', async (t) => {
+  const { a, b, bind, post, data, tools, boot } = await setup(t)
+  await bind(a, 'x', { join: true, keepAlive: true })
+  await bind(b, 'y', { keepAlive: true })
+  const [one, two] = data.bots,
+    old = tools(one)[2]
+  await post(a, 'enabled', { enabled: false })
+  assert.deepEqual(tools(one), [])
+  data.auth = []
+  await data.tick()
+  assert.deepEqual(
+    data.auth.map((a) => a[1]),
+    [8, 8],
+  )
+  data.stop()
+  boot()
+  await until(() => tools(two).length)
+  assert.deepEqual(tools(one), [])
+  assert.equal((await post(a, 'state')).enabled, false)
+  await post(a, 'enabled', { enabled: true })
+  assert.equal((await old.execute({ name: 'town_observe' })).ok, false)
+  assert.equal((await tools(one)[0].execute()).actor.actorId, 7)
+  await post(a, 'forget')
+  assert.deepEqual(tools(one), [])
+  assert.equal((await tools(two)[0].execute()).actor.actorId, 8)
+})
+test('离线、同一适配器更换登录账号时不继承旧绑定，恢复后原工具仍失效', async (t) => {
+  const { a, bind, data, tools } = await setup(t)
+  await bind(a, 'x')
+  const bot = data.bots[0],
+    old = tools(bot)[0]
+  bot.status = 'offline'
+  data['bot/offline'](bot)
+  assert.deepEqual(tools(bot), [])
+  bot.status = 'online'
+  bot.selfId = '303'
+  await data['bot/online'](bot)
+  assert.deepEqual(tools(bot), [])
+  bot.selfId = '101'
+  await data['bot/online'](bot)
+  assert.equal(tools(bot).length, 3)
+  assert.equal((await old.execute()).ok, false)
+})
+test('相同凭据或同角色第二个令牌不能接管已暂停的角色', async (t) => {
+  const { a, b, bind, post, data, tools } = await setup(t)
+  await bind(a, 'x')
+  await post(a, 'enabled', { enabled: false })
+  assert.equal((await bind(b, 'x')).ok, false)
+  const conflict = await bind(b, 'd', { join: true, keepAlive: true })
+  assert.match(conflict.error, /其他 Bot/)
+  assert.equal(conflict.actor, undefined)
+  assert.equal(data.joins, 0)
+  assert.deepEqual(tools(data.bots[1]), [])
+})
+test('旧版共享凭据默认休眠，只能明确迁移给一个 Bot', async (t) => {
+  const { a, b, post, data, tools, legacy, address, boot } = await setup(t)
+  data.stop()
+  writeFileSync(legacy, JSON.stringify({ base: address, token, keepAlive: false }))
+  boot()
+  await data.tick()
+  assert.deepEqual(data.auth, [])
+  assert.ok((await post(a, 'state')).legacy)
+  const results = await Promise.all([post(b, 'migrate'), post(a, 'migrate')])
+  assert.equal(results.filter((r) => r.ok).length, 1)
+  assert.equal(existsSync(legacy), false)
+  assert.deepEqual(tools(data.bots[0]), [])
+  assert.equal((await tools(data.bots[1])[0].execute()).actor.actorId, 7)
+  assert.equal(data.claims, 0)
+})
+test('运行时角色身份发生变化立即停止当前 Bot，不能继续使用旧工具', async (t) => {
+  const { a, bind, post, data, tools } = await setup(t)
+  await bind(a, 'x')
+  const [status, , play] = tools(data.bots[0])
+  data.overrideId = 10
+  assert.equal((await status.execute()).ok, false)
+  assert.deepEqual(tools(data.bots[0]), [])
+  assert.equal((await play.execute({ name: 'town_observe' })).ok, false)
+  assert.equal((await post(a, 'state')).enabled, false)
   assert.equal(data.calls.length, 0)
 })

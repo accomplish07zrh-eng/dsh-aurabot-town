@@ -1,146 +1,314 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
+import { createHash } from 'node:crypto'
+import { join } from 'node:path'
 import { Town, TownError, claim, explain, parseMaterial } from './town.js'
 
 export const name = 'town-fish'
-export const usage = '启用后在插件页粘贴小镇接入材料。仅主人私聊可操控角色，请勿把令牌发进聊天。'
+export const usage = '请先选择 Bot，再绑定小镇角色。仅该 Bot 的主人私聊可以操控角色。'
 export const toolNames = ['mist_status', 'mist_catalog', 'mist_play']
 export const toolSummary = '雾都小镇角色状态、最新玩法、看见闻、聊天、出行、钓鱼与庭院等实际操作。'
 
+// A configured adapter may sign into another account without changing its bot ID.
+function identity(bot) {
+  if (!bot?.platform || !bot.id || !bot.selfId) return
+  const { platform, id, selfId } = bot
+  const key = createHash('sha256')
+    .update(JSON.stringify([platform, id, selfId]))
+    .digest('hex')
+  return { platform, id, selfId, key }
+}
+const read = (file) => JSON.parse(readFileSync(file, 'utf8'))
+const reject = (message) => {
+  throw new TownError(message)
+}
+
 export function apply(ctx) {
-  const file = ctx.dataDir('connection.json')
-  const lifetime = new AbortController()
-  let town,
-    error,
-    binding = false,
-    checking,
-    online = false
-  let keepAlive = false
-  function activate(data) {
-    town = new Town(data)
-    keepAlive = data.keepAlive === true
+  const legacy = ctx.dataDir('connection.json')
+  const root = ctx.dataDir('connections')
+  const records = new Map()
+  const live = new Map()
+  const binding = new Set()
+  const file = (key) => join(root, key, 'connection.json')
+  let disposed = false
+  function save(data) {
+    const key = data.bot.key
+    const tmp = file(key) + '.tmp'
+    try {
+      writeFileSync(tmp, JSON.stringify(data), { mode: 0o600, flush: true })
+      renameSync(tmp, file(key))
+      records.set(key, data)
+    } finally {
+      rmSync(tmp, { force: true })
+    }
   }
-  function forget() {
-    town?.close()
-    town = undefined
-    online = keepAlive = false
-    error = undefined
-    rmSync(file, { force: true })
+  // Remember paused and offline bindings too, so another Bot cannot take the same actor.
+  if (existsSync(root))
+    for (const dir of readdirSync(root, { withFileTypes: true })) {
+      if (!dir.isDirectory() || !/^[0-9a-f]{64}$/.test(dir.name) || !existsSync(file(dir.name))) continue
+      try {
+        const data = read(file(dir.name))
+        const bot = identity(data.bot)
+        if (bot?.key !== dir.name) throw Error()
+        new Town(data)
+        records.set(bot.key, { ...data, bot })
+      } catch {
+        ctx.logger.warn('小镇绑定文件损坏，未加载该 Bot。')
+      }
+    }
+  function connected(bot) {
+    if (disposed || !bot) return false
+    const active = ctx.bots.get(bot.id, bot.platform)
+    return active?.status === 'online' && active.selfId === bot.selfId
   }
-  function snapshot() {
+  function stop(key) {
+    const link = live.get(key)
+    if (!link) return
+    live.delete(key)
+    link.off()
+    link.town.close()
+  }
+  function active(link) {
+    return !!link && live.get(link.bot.key) === link && connected(link.bot)
+  }
+  function start(data) {
+    const { bot } = data
+    if (!data.enabled || !connected(bot)) return
+    const scope = ctx.botScope({ platform: bot.platform, botId: bot.id })
+    if (scope.signal.aborted) return
+    const link = { bot, town: new Town(data), online: false, ready: false }
+    link.town.verify = (actorId, serverId) => {
+      if (!active(link)) reject('当前 Bot 已离线或切换账号。')
+      const record = records.get(bot.key)
+      function block(message) {
+        link.ready = link.online = false
+        link.error = message
+        save({ ...record, enabled: false, conflict: message })
+        stop(bot.key)
+        reject(message)
+      }
+      if (
+        (record.actorId && record.actorId !== actorId) ||
+        (record.serverId && record.serverId !== serverId)
+      )
+        block('镇服或角色身份已变化，请解除绑定后重新接入。')
+      // Reserve before the first room operation. A second token may identify the same actor.
+      for (const other of records.values()) {
+        if (
+          other.bot.key !== bot.key &&
+          other.actorId === actorId &&
+          (other.base === record.base || (serverId && other.serverId === serverId))
+        )
+          block('此角色已绑定其他 Bot，请解除当前绑定并换一个角色。')
+      }
+      if (!record.actorId || record.serverId !== serverId) save({ ...record, actorId, serverId })
+    }
+    link.off = scope.onDispose(() => {
+      if (live.get(bot.key) === link) stop(bot.key)
+    })
+    live.set(bot.key, link)
+    return link
+  }
+  async function check(link, { join = false, refresh = false } = {}) {
+    if (!active(link) || link.checking) return
+    const { town, bot } = link
+    link.checking = true
+    try {
+      const actor = await town.status()
+      if (!active(link)) return
+      const data = records.get(bot.key)
+      if (join && actor.roomId == null && !actor.paused) await town.join()
+      if (!active(link)) return
+      if (refresh || Date.now() - town.updated >= 300000) await town.refresh()
+      if (
+        data.keepAlive &&
+        town.actor.roomId != null &&
+        !town.actor.paused &&
+        town.tools.has('town_observe')
+      ) {
+        const result = await town.call('town_observe', {}, () => active(link))
+        if (!result.ok) reject('房间状态读取失败，请刷新连接。')
+      }
+      link.online = link.ready = true
+      link.error = undefined
+    } catch (e) {
+      link.online = false
+      link.error = explain(e)
+    } finally {
+      link.checking = false
+    }
+  }
+  function sync(tick = false) {
+    const pending = []
+    for (const data of records.values()) {
+      const key = data.bot.key
+      if (!connected(data.bot) || !data.enabled) {
+        stop(key)
+        continue
+      }
+      const link = live.get(key)
+      if (!link) pending.push(check(start(data)))
+      else if (tick && (data.keepAlive || Date.now() - link.town.updated >= 300000))
+        pending.push(check(link))
+    }
+    return Promise.all(pending)
+  }
+  ctx.on('dispose', () => {
+    disposed = true
+    for (const key of live.keys()) stop(key)
+  })
+  ctx.on('bot/online', () => sync())
+  ctx.on('bot/offline', (bot) => {
+    for (const { bot: ref } of live.values())
+      if (
+        ref.platform === bot.platform &&
+        ref.id === bot.id &&
+        (!bot.selfId || ref.selfId === bot.selfId)
+      )
+        stop(ref.key)
+  })
+  ctx.setInterval(() => sync(true), 30000)
+  void sync()
+
+  function bots() {
+    const result = new Map()
+    for (const { bot } of records.values()) result.set(bot.key, bot)
+    for (const account of ctx.bots.list()) {
+      const bot = identity(account)
+      if (bot && connected(bot)) result.set(bot.key, bot)
+    }
+    return result
+  }
+  ctx.server.get('/bots', () => ({
+    ok: true,
+    bots: [...bots().values()].map((bot) => ({
+      ...bot,
+      connected: connected(bot),
+      bound: records.has(bot.key),
+    })),
+  }))
+  function snapshot(bot) {
+    const data = records.get(bot.key)
+    const link = live.get(bot.key)
+    const town = link?.ready ? link.town : undefined
     return {
       ok: true,
-      bound: !!town,
-      online,
-      error,
-      keepAlive,
-      base: town?.base,
+      bot,
+      connected: connected(bot),
+      bound: !!data,
+      enabled: data?.enabled,
+      legacy: existsSync(legacy),
+      online: !!link?.online,
+      error: data?.conflict ?? link?.error,
+      conflict: !!data?.conflict,
+      keepAlive: data?.keepAlive,
+      base: data?.base,
       actor: town?.actor,
       updated: town?.updated,
       count: town?.tools.size,
       tools: town && [...town.tools.values()].map(({ name, description }) => ({ name, description })),
     }
   }
-  async function check({ join = false, refresh = false } = {}) {
-    const current = town
-    if (!current || checking === current) return
-    checking = current
-    try {
-      const actor = await current.status()
-      if (join && actor.roomId == null && !actor.paused) await current.join()
-      if (refresh || Date.now() - current.updated >= 300000) await current.refresh()
-      if (
-        keepAlive &&
-        current.actor.roomId != null &&
-        !current.actor.paused &&
-        current.tools.has('town_observe')
-      ) {
-        const result = await current.call('town_observe', {}, () => town === current)
-        if (!result.ok) throw new TownError('房间状态读取失败，请刷新连接。')
-      }
-      if (current === town) {
-        online = true
-        error = undefined
-      }
-    } catch (e) {
-      if (current === town) {
-        online = false
-        error = explain(e)
-      }
-    } finally {
-      if (checking === current) checking = undefined
-    }
-  }
-  ctx.on('dispose', () => {
-    lifetime.abort()
-    town?.close()
-    town = undefined
-  })
-  if (existsSync(file)) {
-    try {
-      activate(JSON.parse(readFileSync(file, 'utf8')))
-      void check()
-    } catch {
-      error = '无法读取本地绑定，请清除后重新接入。'
-    }
-  }
-  ctx.setInterval(() => {
-    if (town && (keepAlive || Date.now() - town.updated >= 300000)) return check()
-  }, 30000)
-
-  ctx.server.get('/state', snapshot)
-  ctx.server.post('/connect', async (req) => {
-    if (binding || town || existsSync(file))
-      return { ok: false, message: '正在接入或已绑定，请勿重复提交。' }
-    binding = true
-    try {
-      const body = await ctx.server.body(req)
-      const material = parseMaterial(body)
-      mkdirSync(ctx.dataDir(), { recursive: true })
-      // Check local writability before spending a single-use code.
-      const tmp = file + '.tmp'
-      writeFileSync(tmp, '', { mode: 0o600 })
+  function route(path, action) {
+    ctx.server.post(path, async (req) => {
       try {
-        const auth = await claim(material, lifetime.signal)
-        const data = { ...auth, keepAlive: body.keepAlive === true }
-        writeFileSync(tmp, JSON.stringify(data), { flush: true })
-        renameSync(tmp, file)
-        activate(data)
-      } finally {
-        rmSync(tmp, { force: true })
+        const body = await ctx.server.body(req)
+        const bot = bots().get(body?.botKey)
+        if (!bot || disposed) reject('请重新选择 Bot。')
+        if (action) {
+          if (binding.has(bot.key)) reject('该 Bot 正在接入，请稍后重试。')
+          binding.add(bot.key)
+          try {
+            await action(bot, body)
+          } finally {
+            binding.delete(bot.key)
+          }
+        }
+        return snapshot(bot)
+      } catch (e) {
+        return { ok: false, message: explain(e) }
       }
-      await check({ join: body.join === true, refresh: true })
-      return snapshot()
-    } catch (e) {
-      return { ok: false, message: explain(e) }
-    } finally {
-      binding = false
-    }
+    })
+  }
+  route('/state')
+  async function bind(bot, body, migrate) {
+    const { key } = bot
+    if (!connected(bot)) reject('请先登录该 Bot。')
+    if (records.has(key) || existsSync(file(key))) reject('该 Bot 已有绑定，请先解除。')
+    const scope = ctx.botScope({ platform: bot.platform, botId: bot.id })
+    if (migrate && !existsSync(legacy)) reject('旧绑定已迁移或不存在。')
+    const old = migrate ? read(legacy) : undefined
+    const material = migrate ? { base: old.base, token: old.token } : parseMaterial(body)
+    mkdirSync(join(root, key), { recursive: true })
+    // Migration is synchronous up to removal of the old file. Only one Bot may claim it.
+    const auth = migrate ? material : await claim(material, scope.signal)
+    if (disposed || scope.signal.aborted) reject('该 Bot 已停止，请重新接入。')
+    new Town(auth) // Validate the legacy address and credential before moving them.
+    for (const other of records.values())
+      if (other.token === auth.token && other.base === auth.base) reject('此令牌已绑定其他 Bot。')
+    save({ ...auth, bot, enabled: true, keepAlive: (old ?? body).keepAlive === true })
+    if (migrate) rmSync(legacy)
+    const link = start(records.get(key))
+    await check(link, { join: !migrate && body.join === true, refresh: true })
+  }
+  route('/connect', (bot, body) => bind(bot, body, false))
+  route('/migrate', (bot, body) => bind(bot, body, true))
+  route('/refresh', (bot) => check(live.get(bot.key), { refresh: true }))
+  route('/enabled', async (bot, body) => {
+    const data = records.get(bot.key)
+    if (!data || typeof body.enabled !== 'boolean') reject('请检查 Bot 的绑定状态。')
+    if (data.conflict) reject(data.conflict)
+    if (data.enabled === body.enabled) return
+    save({ ...data, enabled: body.enabled })
+    if (body.enabled) await check(start(records.get(bot.key)))
+    else stop(bot.key)
   })
-  ctx.server.post('/refresh', async () => {
-    await check({ refresh: true })
-    return snapshot()
-  })
-  ctx.server.post('/forget', () => {
-    if (binding) return { ok: false, message: '正在接入，请稍后重试。' }
-    try {
-      forget()
-      return snapshot()
-    } catch (e) {
-      return { ok: false, message: explain(e) }
-    }
+  route('/forget', (bot) => {
+    rmSync(file(bot.key), { force: true })
+    records.delete(bot.key)
+    stop(bot.key)
   })
 
-  ctx.tool(({ target, session, sessionId }) => {
-    const current = town
-    const owner = () =>
-      target?.type === 'private' && session?.authority === 5 && session.platformTurn !== false
-    if (!current || !owner()) return []
-    const permitted = () => current === town && owner() && ctx.turnFromOwner(sessionId)
+  ctx.tool(({ target, session, sessionId, selfId }) => {
+    function resolve() {
+      if (
+        target?.type !== 'private' ||
+        session?.authority !== 5 ||
+        session.platformTurn === false ||
+        !target.platform ||
+        !target.botId
+      )
+        return
+      const bot = ctx.bots.get(target.botId, target.platform)
+      if (!bot || bot.status !== 'online' || (selfId && selfId !== bot.selfId)) return
+      if (
+        session.bot &&
+        (session.bot.id !== bot.id ||
+          session.bot.platform !== bot.platform ||
+          (session.bot.selfId && session.bot.selfId !== bot.selfId))
+      )
+        return
+      const link = live.get(identity(bot)?.key)
+      if (link?.ready) return link
+    }
+    const link = resolve()
+    if (!link) return []
+    const current = link.town
+    const permitted = () => resolve() === link && ctx.turnFromOwner(sessionId)
     function guarded(run) {
       return async (args = {}) => {
         if (!permitted()) return { ok: false, message: '只允许主人私聊操作已绑定的角色。' }
         try {
-          return await run(args)
+          const value = await run(args)
+          if (!permitted()) reject('账号或权限已变化，本次结果已丢弃。')
+          return value
         } catch (e) {
           return { ok: false, message: explain(e) }
         }

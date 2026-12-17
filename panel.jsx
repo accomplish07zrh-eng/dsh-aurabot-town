@@ -1,5 +1,81 @@
 const { Card, Btn } = ui
-export default function TownPanel({ running }) {
+export default function TownPanel({ running, accounts = [] }) {
+  const [bots, setBots] = React.useState(null)
+  const [key, setKey] = React.useState('')
+  const [failed, setFailed] = React.useState(false)
+  const [locked, setLocked] = React.useState(false)
+  const reload = React.useCallback(async () => {
+    try {
+      const result = await call('/bots')
+      if (!result?.ok) throw Error()
+      setBots(result.bots)
+      setKey((previous) => previous || (result.bots.length === 1 ? result.bots[0].key : ''))
+      setFailed(false)
+    } catch {
+      setFailed(true)
+    }
+  }, [])
+  React.useEffect(() => {
+    if (!running) return
+    reload()
+    const timer = setInterval(reload, 15000)
+    return () => clearInterval(timer)
+  }, [running, reload])
+  if (!running) return <div className="ab-note">启用插件后，即可为每只 Bot 分别绑定角色。</div>
+  function label(bot) {
+    const account = accounts.find(
+      (a) => a.platform === bot.platform && a.id === bot.id && a.selfId === bot.selfId,
+    )
+    const nick = account?.nickname
+    return `${nick ? nick + ' · ' : ''}${bot.platform} / ${bot.selfId}${bot.selfId === bot.id ? '' : ' (' + bot.id + ')'}`
+  }
+  const selected = bots?.find((bot) => bot.key === key)
+  return (
+    <>
+      <Card title="选择 Bot" desc="每只 Bot 单独绑定一个角色。暂停或解绑只影响当前选择。">
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+          <select
+            aria-label="选择 Bot"
+            disabled={locked || !bots?.length}
+            value={selected?.key || ''}
+            onChange={(e) => setKey(e.target.value)}
+            style={{
+              flex: '1 1 210px',
+              minWidth: 0,
+              maxWidth: '100%',
+              padding: 9,
+              background: 'var(--ab-card-2)',
+              color: 'inherit',
+              border: '1px solid var(--ab-line-2)',
+              borderRadius: 8,
+            }}
+          >
+            <option value="" disabled>
+              {!bots
+                ? '正在读取账号…'
+                : bots.length
+                  ? '请选择要管理的 Bot'
+                  : '请先在 AuraBot 登录机器人账号'}
+            </option>
+            {bots?.map((bot) => (
+              <option key={bot.key} value={bot.key}>
+                {label(bot)} · {bot.connected ? (bot.bound ? '已绑定' : '未绑定') : '离线'}
+              </option>
+            ))}
+          </select>
+          <Btn disabled={locked} onClick={reload}>
+            刷新账号
+          </Btn>
+        </div>
+        {failed && <div className="ab-note err">账号列表读取失败，请刷新。</div>}
+      </Card>
+      {selected && (
+        <BotPanel key={key} botKey={key} label={label(selected)} reload={reload} lock={setLocked} />
+      )}
+    </>
+  )
+}
+function BotPanel({ botKey, label, reload, lock }) {
   const [state, setState] = React.useState(null)
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState('')
@@ -20,17 +96,22 @@ export default function TownPanel({ running }) {
     .town-list details { padding:8px; background:var(--ab-card-2); border-radius:6px }
     .town-list summary { cursor:pointer }
   `)
+  const sequence = React.useRef(0)
   async function run(path, body) {
+    const id = ++sequence.current
+    lock(true)
     setBusy(true)
     setError('')
     try {
-      const result = await call(path, body)
+      const result = await call(path, { ...body, botKey })
+      if (id !== sequence.current) return
       if (!result?.ok) {
         setError(result?.message || '操作失败，请重试。')
         return
       }
       setState(result)
-      if (path === '/connect' || path === '/forget') {
+      if (['/connect', '/forget', '/migrate'].includes(path)) {
+        await reload()
         setMaterial('')
         setAddress('')
         setConfirm(false)
@@ -39,24 +120,24 @@ export default function TownPanel({ running }) {
     } catch {
       setError('无法读取插件状态，请稍后刷新。')
     } finally {
+      lock(false)
       setBusy(false)
     }
   }
   React.useEffect(() => {
-    if (!running) return
     run('/state')
-    const timer = setInterval(
-      () =>
-        call('/state')
-          .then((v) => {
-            if (v?.ok) setState(v)
-          })
-          .catch(() => {}),
-      15000,
-    )
+  }, [])
+  React.useEffect(() => {
+    if (busy) return
+    const timer = setInterval(async () => {
+      const id = ++sequence.current
+      try {
+        const v = await call('/state', { botKey })
+        if (id === sequence.current && v?.ok) setState(v)
+      } catch {}
+    }, 15000)
     return () => clearInterval(timer)
-  }, [running])
-  if (!running) return <div className="ab-note">启用插件后，即可在这里绑定小镇角色。</div>
+  }, [busy, botKey])
   const actor = state?.actor
   const matches =
     state?.tools?.filter((t) =>
@@ -76,10 +157,25 @@ export default function TownPanel({ running }) {
           </Btn>
         ) : !state.bound && !state.error ? (
           <Card
-            title="接入雾都小镇"
+            title={`为 ${label} 绑定角色`}
             desc="在小镇为角色生成接入材料，复制后粘贴到这里。只接受你信任的镇服。"
           >
             <div className="town-stack">
+              {state.legacy && (
+                <div className="ab-note">
+                  发现旧版共用绑定。确认后会移给 {label}，其他 Bot 无法使用。
+                  <div className="town-actions">
+                    <Btn disabled={busy} onClick={() => setConfirm(!confirm)}>
+                      {confirm ? '取消' : '迁移旧绑定'}
+                    </Btn>
+                    {confirm && (
+                      <Btn disabled={busy} onClick={() => run('/migrate')}>
+                        确认移给当前 Bot
+                      </Btn>
+                    )}
+                  </div>
+                </div>
+              )}
               <label>
                 <input
                   type="checkbox"
@@ -143,17 +239,35 @@ export default function TownPanel({ running }) {
             <Card title={actor?.actorName || '雾都小镇'} desc={state.base}>
               <div className="town-stack">
                 <strong>
-                  {state.online ? '连接正常' : '等待连接'} ·{' '}
-                  {actor?.roomId != null
-                    ? `房间 ${actor.roomId} · ${actor.seatKind === 'action' ? '行动席' : '旁观席'}`
-                    : '未入房'}
+                  {!state.enabled
+                    ? '已暂停'
+                    : !state.connected
+                      ? 'Bot 离线'
+                      : state.online
+                        ? '连接正常'
+                        : '等待连接'}{' '}
+                  ·{' '}
+                  {!actor
+                    ? label
+                    : actor.roomId != null
+                      ? `房间 ${actor.roomId} · ${actor.seatKind === 'action' ? '行动席' : '旁观席'}`
+                      : '未入房'}
                 </strong>
                 <small>
                   房内保活{state.keepAlive ? '已开启' : '已关闭'}
                   。只有主人私聊能操作。试试说「看看小镇有什么新玩法」或「去小镇看看谁在」。
                 </small>
                 <div className="town-actions">
-                  <Btn disabled={busy} onClick={() => run('/refresh', {})}>
+                  <Btn
+                    disabled={busy || state.conflict}
+                    onClick={() => run('/enabled', { enabled: !state.enabled })}
+                  >
+                    {state.enabled ? '暂停连接' : '恢复连接'}
+                  </Btn>
+                  <Btn
+                    disabled={busy || !state.connected || !state.enabled}
+                    onClick={() => run('/refresh', {})}
+                  >
                     {busy ? '同步中…' : '刷新连接和玩法'}
                   </Btn>
                   <Btn disabled={busy} onClick={() => setConfirm(!confirm)}>
@@ -161,11 +275,15 @@ export default function TownPanel({ running }) {
                   </Btn>
                   {confirm && (
                     <Btn disabled={busy} onClick={() => run('/forget', {})}>
-                      确认清除本机令牌
+                      确认清除该 Bot 的令牌
                     </Btn>
                   )}
                 </div>
-                {confirm && <small>清除后需要重新接入。此操作不会删除镇上角色或吊销镇服令牌。</small>}
+                {confirm && (
+                  <small>
+                    仅清除 {label} 的绑定，之后需要重新接入。此操作不会删除镇上角色或吊销镇服令牌。
+                  </small>
+                )}
               </div>
             </Card>
             <Card
