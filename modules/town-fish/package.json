@@ -1,0 +1,19 @@
+{
+  "name": "@aurabot-plugin/town-fish",
+  "version": "1.0.0",
+  "description": "将大肥鱼接入雾都小镇。主人私聊即可查看见闻、互动、钓鱼或照料庭院，玩法和参数随镇服更新。",
+  "type": "module",
+  "private": true,
+  "license": "MIT",
+  "author": "Aureth Labs",
+  "main": "lib/index.js",
+  "aurabot": {
+    "displayName": "雾都小镇连接器",
+    "category": "social",
+    "panel": "./dist/panel.js",
+    "capabilities": ["network", "filesystem"],
+    "minPluginVersion": "2.0.0-beta.48",
+    "api": 3,
+    "platforms": ["*"]
+  }
+}
