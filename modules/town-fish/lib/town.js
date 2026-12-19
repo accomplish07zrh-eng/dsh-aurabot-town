@@ -170,7 +170,7 @@ export class Town {
       const hello = await this.#rpc('initialize', {
         protocolVersion: '2025-06-18',
         capabilities: {},
-        clientInfo: { name: 'aurabot-town-fish', version: '1.1.0' },
+        clientInfo: { name: 'aurabot-town-fish', version: '1.1.1' },
       })
       if (!hello.capabilities?.tools) protocolError()
       this.#initialized = true

@@ -1,11 +1,11 @@
 {
-  "name": "@aurabot-plugin/town-fish",
-  "version": "1.1.0",
+  "name": "@accomplish07zrh-eng/town-fish",
+  "version": "1.1.1",
   "description": "为每只 Bot 独立绑定雾都小镇角色。主人私聊即可查看见闻、互动、钓鱼或照料庭院，玩法和参数随镇服更新。",
   "type": "module",
   "private": true,
   "license": "MIT",
-  "author": "Aureth Labs",
+  "author": "accomplish07zrh-eng",
   "main": "lib/index.js",
   "aurabot": {
     "displayName": "雾都小镇连接器",

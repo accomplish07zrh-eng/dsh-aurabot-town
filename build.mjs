@@ -31,7 +31,7 @@ const bytes = zipSync(files, { level: 9, mtime: new Date(2020, 0, 1) })
 mkdirSync('dist', { recursive: true })
 writeFileSync(`dist/${tag}.zip`, bytes)
 const artifact = {
-  url: `https://github.com/aureth-labs/dsh-aurabot-town/releases/download/${tag}/${tag}.zip`,
+  url: `https://github.com/accomplish07zrh-eng/dsh-aurabot-town/releases/download/${tag}/${tag}.zip`,
   sha256: createHash('sha256').update(bytes).digest('hex'),
   size: bytes.length,
 }
