@@ -178,6 +178,22 @@ test('接入材料、短码、令牌和地址边界', () => {
     }),
     { base: address, token },
   )
+  assert.deepEqual(
+    parseMaterial({
+      material: JSON.stringify({
+        bootstrap: { baseUrl: address, access_token: token },
+      }),
+    }),
+    { base: address, token },
+  )
+  assert.deepEqual(
+    parseMaterial({
+      material: JSON.stringify({
+        mcp: { url: address + '/v1/mcp', headers: { authorization: 'Bearer ' + token } },
+      }),
+    }),
+    { base: address, token },
+  )
   for (const value of [
     'http://town.example',
     'https://user@town.example',
@@ -299,6 +315,21 @@ test('后台定时同步新玩法，无需聊天触发，也不会自动入房',
   assert.equal((await use('catalog', { name: 'town_arrived' })).ok, true)
   assert.equal(data.joins, 0)
   assert.equal(data.calls.length, 0)
+})
+test('镇服故障采用退避，手动刷新仍会立即重试', async (t) => {
+  const { data, connect, post, a } = await setup(t)
+  await connect()
+  const previous = (await post(a, 'state')).updated
+  const now = previous + 300001
+  t.mock.method(Date, 'now', () => now)
+  data.denied = 503
+  await data.tick()
+  const failed = data.auth.length
+  assert.ok(failed > 0)
+  await data.tick()
+  assert.equal(data.auth.length, failed)
+  await post(a, 'refresh')
+  assert.ok(data.auth.length > failed)
 })
 async function until(check) {
   for (let n = 0; n < 100; n++) {

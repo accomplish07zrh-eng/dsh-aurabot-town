@@ -1,6 +1,6 @@
 {
   "name": "@accomplish07zrh-eng/town-fish",
-  "version": "1.1.1",
+  "version": "1.2.0",
   "description": "为每只 Bot 独立绑定雾都小镇角色。主人私聊即可查看见闻、互动、钓鱼或照料庭院，玩法和参数随镇服更新。",
   "type": "module",
   "private": true,

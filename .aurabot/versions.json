@@ -1,10 +1,10 @@
 {
   "@accomplish07zrh-eng/town-fish": {
-    "version": "1.1.1",
+    "version": "1.2.0",
     "artifact": {
-      "url": "https://github.com/accomplish07zrh-eng/dsh-aurabot-town/releases/download/aurabot-plugin-town-fish-v1.1.1/aurabot-plugin-town-fish-v1.1.1.zip",
-      "sha256": "508d8253ac892a4459e5d58a506d4226db5c3b2c11248b16359d6609a0fbdbfd",
-      "size": 16805
+      "url": "https://github.com/accomplish07zrh-eng/dsh-aurabot-town/releases/download/aurabot-plugin-town-fish-v1.2.0/aurabot-plugin-town-fish-v1.2.0.zip",
+      "sha256": "73ecaa560c70360930744fe9ffe5d30c015159005220cbb086e0b9ea7a4d171e",
+      "size": 17383
     }
   }
 }

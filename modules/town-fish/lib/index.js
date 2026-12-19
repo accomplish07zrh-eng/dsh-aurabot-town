@@ -81,9 +81,10 @@ export function apply(ctx) {
   function start(data) {
     const { bot } = data
     if (!data.enabled || !connected(bot)) return
+    stop(bot.key)
     const scope = ctx.botScope({ platform: bot.platform, botId: bot.id })
     if (scope.signal.aborted) return
-    const link = { bot, town: new Town(data), online: false, ready: false }
+    const link = { bot, town: new Town(data), online: false, ready: false, retryAt: 0, failures: 0 }
     link.town.verify = (actorId, serverId) => {
       if (!active(link)) reject('当前 Bot 已离线或切换账号。')
       const record = records.get(bot.key)
@@ -116,8 +117,8 @@ export function apply(ctx) {
     live.set(bot.key, link)
     return link
   }
-  async function check(link, { join = false, refresh = false } = {}) {
-    if (!active(link) || link.checking) return
+  async function check(link, { join = false, refresh = false, force = false } = {}) {
+    if (!active(link) || link.checking || (!force && link.retryAt > Date.now())) return
     const { town, bot } = link
     link.checking = true
     try {
@@ -138,9 +139,13 @@ export function apply(ctx) {
       }
       link.online = link.ready = true
       link.error = undefined
+      link.retryAt = 0
+      link.failures = 0
     } catch (e) {
       link.online = false
       link.error = explain(e)
+      link.failures = Math.min(link.failures + 1, 5)
+      link.retryAt = Date.now() + Math.min(300000, 10000 * 2 ** (link.failures - 1))
     } finally {
       link.checking = false
     }
@@ -260,7 +265,7 @@ export function apply(ctx) {
   }
   route('/connect', (bot, body) => bind(bot, body, false))
   route('/migrate', (bot, body) => bind(bot, body, true))
-  route('/refresh', (bot) => check(live.get(bot.key), { refresh: true }))
+  route('/refresh', (bot) => check(live.get(bot.key), { refresh: true, force: true }))
   route('/enabled', async (bot, body) => {
     const data = records.get(bot.key)
     if (!data || typeof body.enabled !== 'boolean') reject('请检查 Bot 的绑定状态。')

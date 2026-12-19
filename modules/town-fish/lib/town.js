@@ -26,6 +26,12 @@ function origin(value, path = '/') {
   return url.origin
 }
 
+function header(headers, name) {
+  if (!object(headers)) return
+  const entry = Object.entries(headers).find(([key]) => key.toLowerCase() === name.toLowerCase())
+  return entry?.[1]
+}
+
 export function parseMaterial({ material, address, mode }) {
   const raw = String(material ?? '').trim()
   let doc = {}
@@ -53,7 +59,13 @@ export function parseMaterial({ material, address, mode }) {
     if (!/^[A-Z0-9]{24}$/.test(normalized)) fail('请检查一次性接入码。已有长期令牌请切换输入方式。')
     return { base, code: normalized }
   }
-  const token = String(json ? (boot.token ?? mcp.headers?.Authorization ?? '') : raw)
+  const token = String(
+    json
+      ? [boot.token, boot.accessToken, boot.access_token, header(mcp.headers, 'authorization')].find(
+          (value) => typeof value === 'string' && value.trim(),
+        ) ?? ''
+      : raw,
+  )
     .replace(/^Bearer\s+/i, '')
     .trim()
   if (!validToken(token)) fail('请粘贴完整接入材料或长期角色令牌，不能使用占位符。')
@@ -61,7 +73,8 @@ export function parseMaterial({ material, address, mode }) {
 }
 
 const validToken = (token) => typeof token === 'string' && /^[\w.~-]{16,2048}$/.test(token)
-const protocolError = () => fail('镇服返回格式不兼容，请检查地址或更新连接器。')
+const protocolError = (detail = '') =>
+  fail(detail ? `镇服返回格式不兼容（${detail}），请检查地址或更新连接器。` : '镇服返回格式不兼容，请检查地址或更新连接器。')
 
 async function request(base, path, signal, { token, body, method, timeout = 12000 }) {
   const timer = AbortSignal.timeout(timeout)
@@ -160,7 +173,9 @@ export class Town {
     if (res.error) {
       this.#initialized = false
       this.updated = 0
-      fail(`小镇接口调用失败（${Number(res.error.code)}），请刷新玩法后检查参数。`)
+      const code = Number.isFinite(Number(res.error.code)) ? Number(res.error.code) : '未知错误'
+      const detail = String(res.error.message ?? '').replaceAll(this.#token, '[已隐藏]').slice(0, 180)
+      fail(`小镇接口调用失败（${code}）${detail ? `：${detail}` : ''}，请刷新玩法后检查参数。`)
     }
     if (!object(res.result)) protocolError()
     return res.result
@@ -170,7 +185,7 @@ export class Town {
       const hello = await this.#rpc('initialize', {
         protocolVersion: '2025-06-18',
         capabilities: {},
-        clientInfo: { name: 'aurabot-town-fish', version: '1.1.1' },
+        clientInfo: { name: 'aurabot-town-fish', version: '1.2.0' },
       })
       if (!hello.capabilities?.tools) protocolError()
       this.#initialized = true
@@ -193,7 +208,7 @@ export class Town {
       cursor = page.nextCursor
       if (cursor && (typeof cursor !== 'string' || cursors.has(cursor) || cursors.size >= 32))
         protocolError()
-      cursors.add(cursor)
+      if (cursor) cursors.add(cursor)
     } while (cursor)
     this.tools = next
     this.updated = Date.now()
