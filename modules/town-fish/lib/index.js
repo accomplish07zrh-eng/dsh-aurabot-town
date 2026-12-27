@@ -38,6 +38,46 @@ export function apply(ctx) {
   const binding = new Set()
   const file = (key) => join(root, key, 'connection.json')
   let disposed = false
+  // AuraBot 2.0.0-dive.1 no longer exposes ctx.botScope() to module plugins; fall back to a local per-bot scope.
+  const localScopes = new Map()
+  const scopeFor =
+    typeof ctx.botScope === 'function'
+      ? (bot) => ctx.botScope({ platform: bot.platform, botId: bot.id })
+      : (bot) => {
+          const key = bot.platform + ':' + bot.id
+          let scope = localScopes.get(key)
+          if (!scope) {
+            const controller = new AbortController()
+            const cleanups = []
+            scope = {
+              platform: bot.platform,
+              botId: bot.id,
+              key,
+              signal: controller.signal,
+              onDispose(fn) {
+                if (controller.signal.aborted) {
+                  try { fn() } catch {}
+                  return () => {}
+                }
+                cleanups.push(fn)
+                return () => {
+                  const index = cleanups.indexOf(fn)
+                  if (index >= 0) cleanups.splice(index, 1)
+                }
+              },
+              dispose() {
+                if (controller.signal.aborted) return
+                controller.abort()
+                localScopes.delete(key)
+                for (const fn of cleanups.splice(0).reverse()) {
+                  try { fn() } catch {}
+                }
+              },
+            }
+            localScopes.set(key, scope)
+          }
+          return scope
+        }
   function save(data) {
     const key = data.bot.key
     const tmp = file(key) + '.tmp'
@@ -82,7 +122,7 @@ export function apply(ctx) {
     const { bot } = data
     if (!data.enabled || !connected(bot)) return
     stop(bot.key)
-    const scope = ctx.botScope({ platform: bot.platform, botId: bot.id })
+    const scope = scopeFor(bot)
     if (scope.signal.aborted) return
     const link = { bot, town: new Town(data), online: false, ready: false, retryAt: 0, failures: 0 }
     link.town.verify = (actorId, serverId) => {
@@ -168,6 +208,7 @@ export function apply(ctx) {
   ctx.on('dispose', () => {
     disposed = true
     for (const key of live.keys()) stop(key)
+    for (const scope of [...localScopes.values()]) scope.dispose()
   })
   ctx.on('bot/online', () => sync())
   ctx.on('bot/offline', (bot) => {
@@ -247,7 +288,7 @@ export function apply(ctx) {
     const { key } = bot
     if (!connected(bot)) reject('请先登录该 Bot。')
     if (records.has(key) || existsSync(file(key))) reject('该 Bot 已有绑定，请先解除。')
-    const scope = ctx.botScope({ platform: bot.platform, botId: bot.id })
+    const scope = scopeFor(bot)
     if (migrate && !existsSync(legacy)) reject('旧绑定已迁移或不存在。')
     const old = migrate ? read(legacy) : undefined
     const material = migrate ? { base: old.base, token: old.token } : parseMaterial(body)
