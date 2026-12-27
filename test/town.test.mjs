@@ -20,7 +20,7 @@ const privateChat = {
   session: { authority: 5 },
   sessionId: 'a',
 }
-async function setup(t) {
+async function setup(t, { botScope = true } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'town-fish-'))
   const data = {
     tools: [descriptor('town_observe'), descriptor('town_leave_room'), descriptor('other_tool')],
@@ -105,7 +105,9 @@ async function setup(t) {
         list: () => data.bots,
         get: (id, platform) => data.bots.find((b) => b.id === id && b.platform === platform),
       },
-      botScope: () => ({ signal: new AbortController().signal, onDispose: () => () => {} }),
+      ...(botScope
+        ? { botScope: () => ({ signal: new AbortController().signal, onDispose: () => () => {} }) }
+        : {}),
       setInterval: (fn) => (data.tick = fn),
       tool: (fn) => (data.factory = fn),
       turnFromOwner: () => data.owner,
@@ -448,4 +450,17 @@ test('运行时角色身份发生变化立即停止当前 Bot，不能继续使�
   assert.equal((await play.execute({ name: 'town_observe' })).ok, false)
   assert.equal((await post(a, 'state')).enabled, false)
   assert.equal(data.calls.length, 0)
+})
+test('宿主不提供 ctx.botScope 时仍可绑定、重启恢复并清理', async (t) => {
+  const { data, connect, boot, file, use } = await setup(t, { botScope: false })
+  const state = await connect({ join: true })
+  assert.equal(state.ok, true)
+  assert.equal(state.bound, true)
+  assert.equal(state.online, true)
+  assert.equal(state.actor.roomId, 9)
+  assert.equal(existsSync(file), true)
+  data.stop()
+  boot()
+  await until(() => data.factory(privateChat).length)
+  assert.equal((await use('status')).actor.actorId, 7)
 })
