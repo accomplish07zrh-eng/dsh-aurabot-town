@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { createServer } from 'node:http'
 import { json } from 'node:stream/consumers'
 import { apply } from '../modules/town-fish/lib/index.js'
-import { parseMaterial } from '../modules/town-fish/lib/town.js'
+import { explain, parseMaterial } from '../modules/town-fish/lib/town.js'
 
 const code = 'A'.repeat(24),
   token = 'x'.repeat(43)
@@ -20,7 +20,7 @@ const privateChat = {
   session: { authority: 5 },
   sessionId: 'a',
 }
-async function setup(t) {
+async function setup(t, { dive = false } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'town-fish-'))
   const data = {
     tools: [descriptor('town_observe'), descriptor('town_leave_room'), descriptor('other_tool')],
@@ -46,6 +46,7 @@ async function setup(t) {
       assert.equal(req.headers.authorization, undefined)
       assert.deepEqual(await json(req), { code })
       data.claims++
+      await data.onClaim?.()
       return reply({ ok: true, data: { token } })
     }
     const credential = req.headers.authorization.slice(7)
@@ -105,7 +106,16 @@ async function setup(t) {
         list: () => data.bots,
         get: (id, platform) => data.bots.find((b) => b.id === id && b.platform === platform),
       },
-      botScope: () => ({ signal: new AbortController().signal, onDispose: () => () => {} }),
+      signal: (data.lifetime = new AbortController()).signal,
+      ...(!dive && {
+        botScope: () => ({
+          signal: new AbortController().signal,
+          onDispose(fn) {
+            data.releaseScope = fn
+            return () => {}
+          },
+        }),
+      }),
       setInterval: (fn) => (data.tick = fn),
       tool: (fn) => (data.factory = fn),
       turnFromOwner: () => data.owner,
@@ -166,6 +176,60 @@ async function setup(t) {
   }
 }
 
+test('Dive 无 botScope：接入、冷启动、离线及重连均按 Bot 隔离', async (t) => {
+  const { connect, data, bind, b, boot, tools } = await setup(t, { dive: true })
+  assert.equal((await connect({ join: true })).online, true)
+  assert.equal((await bind(b, 'y')).actor.actorId, 8)
+  data.stop()
+  boot()
+  const [one, two] = data.bots
+  await until(() => tools(one).length && tools(two).length)
+  const old = tools(one)[0]
+  one.status = 'offline'
+  data['bot/offline'](one)
+  assert.equal((await tools(two)[0].execute()).actor.actorId, 8)
+  one.status = 'online'
+  await data['bot/online'](one)
+  assert.equal((await old.execute()).ok, false)
+  assert.equal((await tools(one)[0].execute()).actor.actorId, 7)
+  assert.equal(data.claims, 1)
+  assert.equal(data.joins, 1)
+})
+test('Dive 兑换期间离线再上线、换号或停用均不落盘、不入房', async (t) => {
+  for (const event of ['reconnect', 'switch', 'dispose', 'abort']) {
+    const { connect, data, file } = await setup(t, { dive: true })
+    data.onClaim = () => {
+      const bot = data.bots[0]
+      if (event === 'switch') bot.selfId = '303'
+      else if (event === 'abort') data.lifetime.abort()
+      else if (event === 'dispose') data.stop()
+      else {
+        bot.status = 'offline'
+        data['bot/offline'](bot)
+        bot.status = 'online'
+        data['bot/online'](bot)
+      }
+    }
+    assert.equal((await connect({ join: true })).ok, false)
+    assert.equal(data.claims, 1)
+    assert.equal(existsSync(file), false)
+    assert.equal(data.joins, 0)
+  }
+})
+test('旧宿主释放 botScope 时仍回收工具', async (t) => {
+  const { connect, data, tools } = await setup(t)
+  await connect()
+  const old = tools(data.bots[0])[0]
+  data.releaseScope()
+  assert.equal((await old.execute()).ok, false)
+  assert.deepEqual(tools(data.bots[0]), [])
+})
+test('仅文件操作错误提示检查目录，不返回异常原文', () => {
+  const message = explain(new TypeError(token))
+  assert.doesNotMatch(message, /权限/)
+  assert.ok(!message.includes(token))
+  assert.match(explain({ syscall: 'open', path: 'connection.json', code: 'EACCES' }), /权限/)
+})
 test('接入材料、短码、令牌和地址边界', () => {
   const address = 'https://town.example'
   assert.deepEqual(parseMaterial({ address, material: code }), { base: address, code })

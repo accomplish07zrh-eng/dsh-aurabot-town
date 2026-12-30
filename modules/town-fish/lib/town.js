@@ -3,8 +3,11 @@ export const object = (v) => v !== null && typeof v === 'object' && !Array.isArr
 const fail = (message) => {
   throw new TownError(message)
 }
-export const explain = (e) =>
-  e instanceof TownError ? e.message : '插件本地操作失败，请检查数据目录读写权限。'
+export function explain(e) {
+  if (e instanceof TownError) return e.message
+  if (e?.path && e.syscall) return '插件数据读写失败，请检查数据目录权限和磁盘空间。'
+  return '连接器运行异常，请检查连接器与 AuraBot 的版本是否兼容。'
+}
 
 function origin(value, path = '/') {
   let url
@@ -185,7 +188,7 @@ export class Town {
       const hello = await this.#rpc('initialize', {
         protocolVersion: '2025-06-18',
         capabilities: {},
-        clientInfo: { name: 'aurabot-town-fish', version: '1.2.0' },
+        clientInfo: { name: 'aurabot-town-fish', version: '1.2.1' },
       })
       if (!hello.capabilities?.tools) protocolError()
       this.#initialized = true

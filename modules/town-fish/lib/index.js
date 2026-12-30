@@ -35,7 +35,7 @@ export function apply(ctx) {
   const root = ctx.dataDir('connections')
   const records = new Map()
   const live = new Map()
-  const binding = new Set()
+  const binding = new Map()
   const file = (key) => join(root, key, 'connection.json')
   let disposed = false
   function save(data) {
@@ -64,15 +64,20 @@ export function apply(ctx) {
       }
     }
   function connected(bot) {
-    if (disposed || !bot) return false
+    if (disposed || ctx.signal.aborted || !bot) return false
     const active = ctx.bots.get(bot.id, bot.platform)
     return active?.status === 'online' && active.selfId === bot.selfId
+  }
+  // Dive exposes bot events and the plugin lifetime, but no per-Bot scope.
+  function botScope(bot) {
+    if ('botScope' in ctx && typeof ctx.botScope === 'function')
+      return ctx.botScope({ platform: bot.platform, botId: bot.id })
   }
   function stop(key) {
     const link = live.get(key)
     if (!link) return
     live.delete(key)
-    link.off()
+    link.off?.()
     link.town.close()
   }
   function active(link) {
@@ -82,8 +87,8 @@ export function apply(ctx) {
     const { bot } = data
     if (!data.enabled || !connected(bot)) return
     stop(bot.key)
-    const scope = ctx.botScope({ platform: bot.platform, botId: bot.id })
-    if (scope.signal.aborted) return
+    const scope = botScope(bot)
+    if (scope?.signal.aborted) return
     const link = { bot, town: new Town(data), online: false, ready: false, retryAt: 0, failures: 0 }
     link.town.verify = (actorId, serverId) => {
       if (!active(link)) reject('当前 Bot 已离线或切换账号。')
@@ -111,7 +116,7 @@ export function apply(ctx) {
       }
       if (!record.actorId || record.serverId !== serverId) save({ ...record, actorId, serverId })
     }
-    link.off = scope.onDispose(() => {
+    link.off = scope?.onDispose(() => {
       if (live.get(bot.key) === link) stop(bot.key)
     })
     live.set(bot.key, link)
@@ -167,17 +172,15 @@ export function apply(ctx) {
   }
   ctx.on('dispose', () => {
     disposed = true
+    for (const { controller } of binding.values()) controller.abort()
     for (const key of live.keys()) stop(key)
   })
   ctx.on('bot/online', () => sync())
   ctx.on('bot/offline', (bot) => {
-    for (const { bot: ref } of live.values())
-      if (
-        ref.platform === bot.platform &&
-        ref.id === bot.id &&
-        (!bot.selfId || ref.selfId === bot.selfId)
-      )
-        stop(ref.key)
+    const matches = (ref) =>
+      ref.platform === bot.platform && ref.id === bot.id && (!bot.selfId || ref.selfId === bot.selfId)
+    for (const { bot: ref, controller } of binding.values()) if (matches(ref)) controller.abort()
+    for (const { bot: ref } of live.values()) if (matches(ref)) stop(ref.key)
   })
   ctx.setInterval(() => sync(true), 30000)
   void sync()
@@ -229,9 +232,10 @@ export function apply(ctx) {
         if (!bot || disposed) reject('请重新选择 Bot。')
         if (action) {
           if (binding.has(bot.key)) reject('该 Bot 正在接入，请稍后重试。')
-          binding.add(bot.key)
+          const controller = new AbortController()
+          binding.set(bot.key, { bot, controller })
           try {
-            await action(bot, body)
+            await action(bot, body, controller.signal)
           } finally {
             binding.delete(bot.key)
           }
@@ -243,18 +247,18 @@ export function apply(ctx) {
     })
   }
   route('/state')
-  async function bind(bot, body, migrate) {
+  async function bind(bot, body, offline, migrate = false) {
     const { key } = bot
     if (!connected(bot)) reject('请先登录该 Bot。')
     if (records.has(key) || existsSync(file(key))) reject('该 Bot 已有绑定，请先解除。')
-    const scope = ctx.botScope({ platform: bot.platform, botId: bot.id })
+    const signal = AbortSignal.any([offline, botScope(bot)?.signal ?? ctx.signal])
     if (migrate && !existsSync(legacy)) reject('旧绑定已迁移或不存在。')
     const old = migrate ? read(legacy) : undefined
     const material = migrate ? { base: old.base, token: old.token } : parseMaterial(body)
     mkdirSync(join(root, key), { recursive: true })
     // Migration is synchronous up to removal of the old file. Only one Bot may claim it.
-    const auth = migrate ? material : await claim(material, scope.signal)
-    if (disposed || scope.signal.aborted) reject('该 Bot 已停止，请重新接入。')
+    const auth = migrate ? material : await claim(material, signal)
+    if (signal.aborted || !connected(bot)) reject('该 Bot 已离线或切换账号，请重新接入。')
     new Town(auth) // Validate the legacy address and credential before moving them.
     for (const other of records.values())
       if (other.token === auth.token && other.base === auth.base) reject('此令牌已绑定其他 Bot。')
@@ -263,8 +267,8 @@ export function apply(ctx) {
     const link = start(records.get(key))
     await check(link, { join: !migrate && body.join === true, refresh: true })
   }
-  route('/connect', (bot, body) => bind(bot, body, false))
-  route('/migrate', (bot, body) => bind(bot, body, true))
+  route('/connect', bind)
+  route('/migrate', (bot, body, signal) => bind(bot, body, signal, true))
   route('/refresh', (bot) => check(live.get(bot.key), { refresh: true, force: true }))
   route('/enabled', async (bot, body) => {
     const data = records.get(bot.key)
